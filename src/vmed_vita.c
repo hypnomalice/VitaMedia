@@ -43,6 +43,9 @@ VmedResult  vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
 #include <psp2/jpeg.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/sysmodule.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #define VMED_MAX_MEMBLOCKS 16u
 
@@ -66,16 +69,20 @@ static size_t   s_jpeg_phy_size = 0u;
 
 static void *vmed_default_alloc(void *arg, uint32_t align, uint32_t size) {
     (void)arg;
-    if (align < 16u) align = 16u;
-    size_t a = (size_t)align;
-    size_t sz = ((size_t)size + a - 1u) & ~(a - 1u);
-    if (sz == 0u) sz = a;
-    return aligned_alloc(a, sz);
+    size_t a = 16u;
+    while (a < (size_t)align && a < (1u << 20)) a <<= 1;
+    if (size == 0u) size = 16u;
+    void *raw = malloc((size_t)size + a + sizeof(void *));
+    if (!raw) return NULL;
+    uintptr_t addr = ((uintptr_t)raw + sizeof(void *) + (a - 1u)) & ~(uintptr_t)(a - 1u);
+    ((void **)addr)[-1] = raw;
+    return (void *)addr;
 }
 
 static void vmed_default_free(void *arg, void *ptr) {
     (void)arg;
-    free(ptr);
+    if (!ptr) return;
+    free(((void **)ptr)[-1]);
 }
 
 static void *vmed_frame_alloc(void *arg, uint32_t align, uint32_t size) {
@@ -83,9 +90,20 @@ static void *vmed_frame_alloc(void *arg, uint32_t align, uint32_t size) {
     if (p && p->desc.frame_alloc) {
         return p->desc.frame_alloc(p->desc.alloc_user, align, size);
     }
-    /* Allocate 4 KiB-aligned LPDDR memblock (ready for sceGxmMapMemory or CPU reads) */
-    uint32_t aligned = (size + 4095u) & ~4095u;
-    SceUID uid = sceKernelAllocMemBlock("VmedFrame", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, aligned, NULL);
+    /* SceAvPlayer hardware H.264 decoder requires physically contiguous uncached buffers
+     * (1 MiB aligned USER_MAIN_PHYCONT_NC_RW, with 256 KiB aligned USER_CDRAM_RW fallback). */
+    uint32_t phy_sz = (size + 0xFFFFFu) & ~0xFFFFFu;
+    if (phy_sz == 0u) phy_sz = 0x100000u;
+    SceUID uid = sceKernelAllocMemBlock("VmedFrame",
+                                        SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW,
+                                        phy_sz, NULL);
+    if (uid < 0) {
+        uint32_t cd_sz = (size + 0x3FFFFu) & ~0x3FFFFu;
+        if (cd_sz == 0u) cd_sz = 0x40000u;
+        uid = sceKernelAllocMemBlock("VmedFrame",
+                                     SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
+                                     cd_sz, NULL);
+    }
     if (uid < 0) return NULL;
     void *base = NULL;
     if (sceKernelGetMemBlockBase(uid, &base) < 0) {
@@ -126,7 +144,15 @@ static void vmed_frame_free(void *arg, void *ptr) {
 VmedPlayer *vmed_player_open(const char *path, const VmedPlayerDesc *desc) {
     if (!path) return NULL;
     if (!s_avplayer_mod_loaded) {
-        if (sceSysmoduleLoadModule(SCE_SYSMODULE_AVPLAYER) < 0) return NULL;
+        if (sceSysmoduleIsLoaded(SCE_SYSMODULE_AVCDEC) != SCE_SYSMODULE_LOADED) {
+            sceSysmoduleLoadModule(SCE_SYSMODULE_AVCDEC);
+        }
+        if (sceSysmoduleIsLoaded(SCE_SYSMODULE_AUDIOCODEC) != SCE_SYSMODULE_LOADED) {
+            sceSysmoduleLoadModule(SCE_SYSMODULE_AUDIOCODEC);
+        }
+        if (sceSysmoduleIsLoaded(SCE_SYSMODULE_AVPLAYER) != SCE_SYSMODULE_LOADED) {
+            if (sceSysmoduleLoadModule(SCE_SYSMODULE_AVPLAYER) < 0) return NULL;
+        }
         s_avplayer_mod_loaded = true;
     }
 
@@ -150,8 +176,10 @@ VmedPlayer *vmed_player_open(const char *path, const VmedPlayerDesc *desc) {
     init.numOutputVideoFrameBuffers          = p->desc.num_frame_buffers;
     init.autoStart                           = p->desc.auto_start ? SCE_TRUE : SCE_FALSE;
 
+    /* Note: SceAvPlayerHandle is a pointer in Vita user RAM (0x81xxxxxx -> bit 31 set,
+     * which appears negative as signed SceAvPlayerHandle/int); 0 indicates failure. */
     p->handle = sceAvPlayerInit(&init);
-    if (p->handle < 0) {
+    if (p->handle == 0) {
         free(p);
         return NULL;
     }
@@ -170,7 +198,7 @@ VmedPlayer *vmed_player_open(const char *path, const VmedPlayerDesc *desc) {
 
 void vmed_player_close(VmedPlayer *player) {
     if (!player) return;
-    if (player->handle >= 0) {
+    if (player->handle != 0) {
         sceAvPlayerStop(player->handle);
         sceAvPlayerClose(player->handle);
     }
@@ -419,7 +447,45 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
             const uint8_t *ur = u_plane + (size_t)(y / v_sub) * u_stride;
             const uint8_t *vr = v_plane + (size_t)(y / v_sub) * v_stride;
             uint32_t *dst = out_rgba + (size_t)y * w;
-            for (uint32_t x = 0u; x < w; ++x) {
+            uint32_t x = 0u;
+#ifdef __ARM_NEON
+            if (h_sub == 2u) {
+                for (; x + 8u <= w; x += 8u) {
+                    uint8x8_t y8 = vld1_u8(yr + x);
+                    uint32_t u4, v4;
+                    memcpy(&u4, ur + (x >> 1), 4u);
+                    memcpy(&v4, vr + (x >> 1), 4u);
+                    uint8x8_t uh = vreinterpret_u8_u32(vdup_n_u32(u4));
+                    uint8x8_t vh = vreinterpret_u8_u32(vdup_n_u32(v4));
+                    uint8x8_t u8 = vzip_u8(uh, uh).val[0];
+                    uint8x8_t v8 = vzip_u8(vh, vh).val[0];
+
+                    int16x8_t y16 = vreinterpretq_s16_u16(vmovl_u8(y8));
+                    int16x8_t cb  = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), vdupq_n_s16(128));
+                    int16x8_t cr  = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), vdupq_n_s16(128));
+
+                    int32x4_t y_lo = vshll_n_s16(vget_low_s16(y16), 8);
+                    int32x4_t y_hi = vshll_n_s16(vget_high_s16(y16), 8);
+                    int16x4_t cb_lo = vget_low_s16(cb), cb_hi = vget_high_s16(cb);
+                    int16x4_t cr_lo = vget_low_s16(cr), cr_hi = vget_high_s16(cr);
+
+                    int32x4_t r_lo = vmlal_n_s16(y_lo, cr_lo, 359);
+                    int32x4_t r_hi = vmlal_n_s16(y_hi, cr_hi, 359);
+                    int32x4_t g_lo = vmlal_n_s16(vmlal_n_s16(y_lo, cb_lo, -88), cr_lo, -183);
+                    int32x4_t g_hi = vmlal_n_s16(vmlal_n_s16(y_hi, cb_hi, -88), cr_hi, -183);
+                    int32x4_t b_lo = vmlal_n_s16(y_lo, cb_lo, 454);
+                    int32x4_t b_hi = vmlal_n_s16(y_hi, cb_hi, 454);
+
+                    uint8x8x4_t rgba;
+                    rgba.val[0] = vqmovun_s16(vcombine_s16(vshrn_n_s32(r_lo, 8), vshrn_n_s32(r_hi, 8)));
+                    rgba.val[1] = vqmovun_s16(vcombine_s16(vshrn_n_s32(g_lo, 8), vshrn_n_s32(g_hi, 8)));
+                    rgba.val[2] = vqmovun_s16(vcombine_s16(vshrn_n_s32(b_lo, 8), vshrn_n_s32(b_hi, 8)));
+                    rgba.val[3] = vdup_n_u8(255u);
+                    vst4_u8((uint8_t *)(dst + x), rgba);
+                }
+            }
+#endif
+            for (; x < w; ++x) {
                 int32_t Y  = (int32_t)yr[x];
                 int32_t Cb = (int32_t)ur[x / h_sub] - 128;
                 int32_t Cr = (int32_t)vr[x / h_sub] - 128;

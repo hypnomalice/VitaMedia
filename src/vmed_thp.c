@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
 /* =========================================================================
  * Big-Endian Helpers for Nintendo .THP Container
  * ========================================================================= */
@@ -280,6 +284,37 @@ static inline uint32_t yuv_to_rgba_pixel(int32_t y, int32_t u, int32_t v) {
     return r | (g << 8) | (b << 16) | 0xFF000000u;
 }
 
+#ifdef __ARM_NEON
+static inline void neon_bt601_8px(uint8x8_t y8, uint8x8_t u8, uint8x8_t v8, uint8_t *dst) {
+    int16x8_t c = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y8)), vdupq_n_s16(16));
+    int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), vdupq_n_s16(128));
+    int16x8_t e = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), vdupq_n_s16(128));
+
+    int16x4_t c_lo = vget_low_s16(c),  c_hi = vget_high_s16(c);
+    int16x4_t d_lo = vget_low_s16(d),  d_hi = vget_high_s16(d);
+    int16x4_t e_lo = vget_low_s16(e),  e_hi = vget_high_s16(e);
+
+    int32x4_t y_lo = vmull_n_s16(c_lo, 298);
+    int32x4_t y_hi = vmull_n_s16(c_hi, 298);
+
+    int32x4_t r_lo = vmlal_n_s16(y_lo, e_lo, 409);
+    int32x4_t r_hi = vmlal_n_s16(y_hi, e_hi, 409);
+
+    int32x4_t g_lo = vmlal_n_s16(vmlal_n_s16(y_lo, d_lo, -100), e_lo, -208);
+    int32x4_t g_hi = vmlal_n_s16(vmlal_n_s16(y_hi, d_hi, -100), e_hi, -208);
+
+    int32x4_t b_lo = vmlal_n_s16(y_lo, d_lo, 516);
+    int32x4_t b_hi = vmlal_n_s16(y_hi, d_hi, 516);
+
+    uint8x8x4_t rgba;
+    rgba.val[0] = vqmovun_s16(vcombine_s16(vrshrn_n_s32(r_lo, 8), vrshrn_n_s32(r_hi, 8)));
+    rgba.val[1] = vqmovun_s16(vcombine_s16(vrshrn_n_s32(g_lo, 8), vrshrn_n_s32(g_hi, 8)));
+    rgba.val[2] = vqmovun_s16(vcombine_s16(vrshrn_n_s32(b_lo, 8), vrshrn_n_s32(b_hi, 8)));
+    rgba.val[3] = vdup_n_u8(255u);
+    vst4_u8(dst, rgba);
+}
+#endif
+
 void vmed_nv12_to_rgba(const uint8_t *y_plane, const uint8_t *uv_plane,
                        uint32_t width, uint32_t height, uint32_t y_stride, uint32_t uv_stride,
                        uint32_t *out_rgba) {
@@ -291,7 +326,19 @@ void vmed_nv12_to_rgba(const uint8_t *y_plane, const uint8_t *uv_plane,
         const uint8_t *yr  = y_plane + (size_t)y * y_stride;
         const uint8_t *uvr = uv_plane + (size_t)(y >> 1) * uv_stride;
         uint32_t *dst      = out_rgba + (size_t)y * width;
-        for (uint32_t x = 0; x < width; ++x) {
+        uint32_t x = 0u;
+#ifdef __ARM_NEON
+        for (; x + 8u <= width; x += 8u) {
+            uint8x8_t y8 = vld1_u8(yr + x);
+            /* Load 4 interleaved (U,V) pairs = 8 bytes -> deinterleave & duplicate to 8 lanes */
+            uint8x8_t uv_raw = vld1_u8(uvr + x);
+            uint8x8x2_t uz = vuzp_u8(uv_raw, uv_raw);
+            uint8x8_t u8 = vzip_u8(uz.val[0], uz.val[0]).val[0];
+            uint8x8_t v8 = vzip_u8(uz.val[1], uz.val[1]).val[0];
+            neon_bt601_8px(y8, u8, v8, (uint8_t *)(dst + x));
+        }
+#endif
+        for (; x < width; ++x) {
             uint32_t uv_idx = (x & ~1u);
             dst[x] = yuv_to_rgba_pixel(yr[x], uvr[uv_idx], uvr[uv_idx + 1u]);
         }
@@ -312,7 +359,21 @@ void vmed_i420_to_rgba(const uint8_t *y_plane, const uint8_t *u_plane, const uin
         const uint8_t *ur = u_plane + (size_t)(y >> 1) * u_stride;
         const uint8_t *vr = v_plane + (size_t)(y >> 1) * v_stride;
         uint32_t *dst     = out_rgba + (size_t)y * width;
-        for (uint32_t x = 0; x < width; ++x) {
+        uint32_t x = 0u;
+#ifdef __ARM_NEON
+        for (; x + 8u <= width; x += 8u) {
+            uint8x8_t y8 = vld1_u8(yr + x);
+            uint32_t u4, v4;
+            memcpy(&u4, ur + (x >> 1), 4u);
+            memcpy(&v4, vr + (x >> 1), 4u);
+            uint8x8_t u_half = vreinterpret_u8_u32(vdup_n_u32(u4));
+            uint8x8_t v_half = vreinterpret_u8_u32(vdup_n_u32(v4));
+            uint8x8_t u8 = vzip_u8(u_half, u_half).val[0];
+            uint8x8_t v8 = vzip_u8(v_half, v_half).val[0];
+            neon_bt601_8px(y8, u8, v8, (uint8_t *)(dst + x));
+        }
+#endif
+        for (; x < width; ++x) {
             dst[x] = yuv_to_rgba_pixel(yr[x], ur[x >> 1], vr[x >> 1]);
         }
     }
