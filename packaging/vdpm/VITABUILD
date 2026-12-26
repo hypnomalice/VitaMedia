@@ -7,7 +7,7 @@ url="https://github.com/hypnomalice/VitaMedia"
 license=('MIT')
 options=('staticlibs')
 source=("https://github.com/hypnomalice/VitaMedia/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('99618c4a3114bd32eff9783ce3a0e62f0339db50c7bb911fe7ed571d187b391c')
 
 build() {
   cd "VitaMedia-${pkgver}"
