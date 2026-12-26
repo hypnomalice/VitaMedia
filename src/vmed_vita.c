@@ -58,10 +58,11 @@ struct VmedPlayer {
     VmedMemBlock      blocks[VMED_MAX_MEMBLOCKS];
 };
 
-static bool s_avplayer_mod_loaded = false;
-static bool s_jpeg_inited = false;
-static uint8_t *s_jpeg_yuv_scratch = NULL;
-static size_t   s_jpeg_yuv_cap = 0u;
+static bool     s_avplayer_mod_loaded = false;
+static bool     s_jpeg_inited = false;
+static SceUID   s_jpeg_phy_uid = -1;
+static uint8_t *s_jpeg_phy_base = NULL;
+static size_t   s_jpeg_phy_size = 0u;
 
 static void *vmed_default_alloc(void *arg, uint32_t align, uint32_t size) {
     (void)arg;
@@ -249,13 +250,50 @@ bool vmed_player_poll_audio(VmedPlayer *player, VmedAudioFrame *out_audio) {
 }
 
 /* =========================================================================
- * Hardware SceJpeg MJPEG Decoder
+ * Hardware SceJpeg MJPEG Decoder (Physically Contiguous Staging Buffer)
  * ========================================================================= */
+
+static bool vmed_jpeg_ensure_phycont(size_t need_bytes) {
+    /* SceJpeg hardware DMA requires physically contiguous memory (1 MiB multiple). */
+    size_t aligned = (need_bytes + 0xFFFFFu) & ~(size_t)0xFFFFFu;
+    if (aligned < 4u * 1024u * 1024u) aligned = 4u * 1024u * 1024u;
+    if (s_jpeg_phy_base && s_jpeg_phy_size >= aligned) return true;
+
+    if (s_jpeg_phy_uid >= 0) {
+        sceKernelFreeMemBlock(s_jpeg_phy_uid);
+        s_jpeg_phy_uid  = -1;
+        s_jpeg_phy_base = NULL;
+        s_jpeg_phy_size = 0u;
+    }
+
+    SceUID uid = sceKernelAllocMemBlock("VmedJpegPhy",
+                                        SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW,
+                                        (SceSize)aligned, NULL);
+    if (uid < 0) return false;
+    void *base = NULL;
+    if (sceKernelGetMemBlockBase(uid, &base) < 0 || !base) {
+        sceKernelFreeMemBlock(uid);
+        return false;
+    }
+    s_jpeg_phy_uid  = uid;
+    s_jpeg_phy_base = (uint8_t *)base;
+    s_jpeg_phy_size = aligned;
+    return true;
+}
 
 VmedResult vmed_jpeg_init(int32_t decoder_count) {
     if (s_jpeg_inited) return VMED_OK;
     if (decoder_count <= 0) decoder_count = 1;
-    if (sceJpegInitMJpeg(decoder_count) < 0) return VMED_ERR_SYS;
+    if (!vmed_jpeg_ensure_phycont(4u * 1024u * 1024u)) return VMED_ERR_OUT_OF_MEMORY;
+    SceJpegMJpegInitParam param;
+    param.size         = sizeof(param);
+    param.decoderCount = decoder_count;
+    param.options      = 1; /* LPDDR2 physically contiguous memory */
+    int rc = sceJpegInitMJpegWithParam(&param);
+    if (rc < 0) {
+        rc = sceJpegInitMJpeg(decoder_count);
+        if (rc < 0) return VMED_ERR_SYS;
+    }
     s_jpeg_inited = true;
     return VMED_OK;
 }
@@ -265,16 +303,22 @@ void vmed_jpeg_shutdown(void) {
         sceJpegFinishMJpeg();
         s_jpeg_inited = false;
     }
-    free(s_jpeg_yuv_scratch);
-    s_jpeg_yuv_scratch = NULL;
-    s_jpeg_yuv_cap = 0u;
+    if (s_jpeg_phy_uid >= 0) {
+        sceKernelFreeMemBlock(s_jpeg_phy_uid);
+        s_jpeg_phy_uid  = -1;
+        s_jpeg_phy_base = NULL;
+        s_jpeg_phy_size = 0u;
+    }
 }
 
 VmedResult vmed_jpeg_get_info(const void *jpeg_bytes, size_t jpeg_size, VmedJpegInfo *out_info) {
     if (!jpeg_bytes || jpeg_size == 0u || !out_info) return VMED_ERR_INVALID_ARG;
+    if (!vmed_jpeg_ensure_phycont(jpeg_size + 64u)) return VMED_ERR_OUT_OF_MEMORY;
+    memcpy(s_jpeg_phy_base, jpeg_bytes, jpeg_size);
+
     SceJpegOutputInfo ji;
     memset(&ji, 0, sizeof(ji));
-    if (sceJpegGetOutputInfo((const SceUInt8 *)jpeg_bytes, (SceSize)jpeg_size, 0, 0, &ji) < 0) {
+    if (sceJpegGetOutputInfo(s_jpeg_phy_base, (SceSize)jpeg_size, 0, 0, &ji) < 0) {
         return VMED_ERR_FORMAT;
     }
     out_info->width        = ji.width;
@@ -293,32 +337,106 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
         if (ir != VMED_OK) return ir;
     }
 
+    size_t in_aligned = (jpeg_size + 255u) & ~(size_t)255u;
+    if (!vmed_jpeg_ensure_phycont(in_aligned + 256u)) return VMED_ERR_OUT_OF_MEMORY;
+    memcpy(s_jpeg_phy_base, jpeg_bytes, jpeg_size);
+
+    /* Query YCbCr output info (format = -1 / NO_CSC_OUTPUT) with fallback to format = 0 */
     SceJpegOutputInfo ji;
     memset(&ji, 0, sizeof(ji));
-    if (sceJpegGetOutputInfo((const SceUInt8 *)jpeg_bytes, (SceSize)jpeg_size, 0, 0, &ji) < 0) {
-        return VMED_ERR_FORMAT;
+    int info_ret = sceJpegGetOutputInfo(s_jpeg_phy_base, (SceSize)jpeg_size, -1, 0, &ji);
+    if (info_ret < 0 || ji.width == 0u || ji.height == 0u) {
+        memset(&ji, 0, sizeof(ji));
+        info_ret = sceJpegGetOutputInfo(s_jpeg_phy_base, (SceSize)jpeg_size, 0, 0, &ji);
+        if (info_ret < 0 || ji.width == 0u || ji.height == 0u) {
+            return VMED_ERR_FORMAT;
+        }
     }
+
     size_t rgba_need = (size_t)ji.width * ji.height * 4u;
     if (out_rgba_bytes < rgba_need) return VMED_ERR_OUT_OF_MEMORY;
 
-    size_t yuv_need = ji.outputSize > 0u ? (size_t)ji.outputSize : (rgba_need);
-    if (yuv_need > s_jpeg_yuv_cap) {
-        uint8_t *nb = (uint8_t *)realloc(s_jpeg_yuv_scratch, yuv_need);
-        if (!nb) return VMED_ERR_OUT_OF_MEMORY;
-        s_jpeg_yuv_scratch = nb;
-        s_jpeg_yuv_cap     = yuv_need;
+    size_t yuv_need     = ji.outputSize > 0u ? (size_t)ji.outputSize : rgba_need;
+    size_t work_need    = ji.unk_0xc > 0u ? (size_t)ji.unk_0xc : (256u * 1024u);
+    size_t yuv_aligned  = (yuv_need + 255u) & ~(size_t)255u;
+    size_t work_aligned = (work_need + 255u) & ~(size_t)255u;
+    size_t rgba_aligned = (rgba_need + 255u) & ~(size_t)255u;
+    size_t total_need   = in_aligned + yuv_aligned + work_aligned + rgba_aligned;
+    if (total_need > s_jpeg_phy_size) {
+        if (!vmed_jpeg_ensure_phycont(total_need)) return VMED_ERR_OUT_OF_MEMORY;
+        memcpy(s_jpeg_phy_base, jpeg_bytes, jpeg_size);
     }
 
-    int dec_ret = sceJpegDecodeMJpegYCbCr((const SceUInt8 *)jpeg_bytes, (SceSize)jpeg_size,
-                                          0, s_jpeg_yuv_scratch, (SceSize)yuv_need, NULL, 0u);
+    uint8_t *phy_in   = s_jpeg_phy_base;
+    uint8_t *phy_yuv  = phy_in + in_aligned;
+    uint8_t *phy_work = phy_yuv + yuv_aligned;
+    uint8_t *phy_rgba = phy_work + work_aligned;
+
+    /* Note: VitaSDK <psp2/jpeg.h> misplaces `mode` at arg 3; real SceJpeg ABI is
+     * (pJpeg, isize, pYCbCr, osize, decodeMode, pCoefBuffer, coefBufferSize). */
+    typedef int (*VmedJpegDecodeYCbCrFn)(const SceUInt8 *, SceSize, SceUInt8 *, SceSize,
+                                         SceInt32, void *, SceSize);
+    VmedJpegDecodeYCbCrFn dec_fn = (VmedJpegDecodeYCbCrFn)(uintptr_t)&sceJpegDecodeMJpegYCbCr;
+    int dec_ret = dec_fn(phy_in, (SceSize)jpeg_size,
+                         phy_yuv, (SceSize)yuv_need,
+                         0, phy_work, (SceSize)work_need);
     if (dec_ret < 0) return VMED_ERR_FORMAT;
 
-    int csc_ret = sceJpegMJpegCsc((SceUInt8 *)out_rgba, s_jpeg_yuv_scratch,
-                                  (SceSize)yuv_need, (SceInt32)ji.width, 0, ji.colorSpace);
-    if (csc_ret < 0) return VMED_ERR_SYS;
+    /* Convert hardware-decoded full-range JPEG YCbCr planes (4:2:0 / 4:2:2 / 4:4:4 / gray)
+     * directly to RGBA8888 (avoids VitaSDK sceJpegMJpegCsc ABI mismatches). */
+    uint32_t w = ji.width;
+    uint32_t h = ji.height;
+    uint32_t y_stride = (ji.pitch[0].x >= w) ? ji.pitch[0].x : w;
+    uint32_t y_rows   = (ji.pitch[0].y >= h) ? ji.pitch[0].y : h;
+    uint32_t cs_type  = ((uint32_t)ji.colorSpace >> 16) & 0xFFu;
+    uint32_t h_sub    = ((uint32_t)ji.colorSpace >> 8) & 0xFFu;
+    uint32_t v_sub    = ((uint32_t)ji.colorSpace) & 0xFFu;
+    if (h_sub == 0u || h_sub > 4u) h_sub = 2u;
+    if (v_sub == 0u || v_sub > 4u) v_sub = 2u;
 
-    if (out_w) *out_w = ji.width;
-    if (out_h) *out_h = ji.height;
+    const uint8_t *y_plane = phy_yuv;
+    if (cs_type == 1u) {
+        /* Grayscale (Y-only) */
+        for (uint32_t y = 0u; y < h; ++y) {
+            const uint8_t *yr = y_plane + (size_t)y * y_stride;
+            uint32_t *dst = out_rgba + (size_t)y * w;
+            for (uint32_t x = 0u; x < w; ++x) {
+                uint32_t g = yr[x];
+                dst[x] = g | (g << 8) | (g << 16) | 0xFF000000u;
+            }
+        }
+    } else {
+        uint32_t cw = (w + h_sub - 1u) / h_sub;
+        uint32_t ch = (h + v_sub - 1u) / v_sub;
+        uint32_t u_stride = (ji.pitch[1].x >= cw) ? ji.pitch[1].x : cw;
+        uint32_t u_rows   = (ji.pitch[1].y >= ch) ? ji.pitch[1].y : ch;
+        uint32_t v_stride = (ji.pitch[2].x >= cw) ? ji.pitch[2].x : cw;
+        const uint8_t *u_plane = y_plane + (size_t)y_stride * y_rows;
+        const uint8_t *v_plane = u_plane + (size_t)u_stride * u_rows;
+
+        for (uint32_t y = 0u; y < h; ++y) {
+            const uint8_t *yr = y_plane + (size_t)y * y_stride;
+            const uint8_t *ur = u_plane + (size_t)(y / v_sub) * u_stride;
+            const uint8_t *vr = v_plane + (size_t)(y / v_sub) * v_stride;
+            uint32_t *dst = out_rgba + (size_t)y * w;
+            for (uint32_t x = 0u; x < w; ++x) {
+                int32_t Y  = (int32_t)yr[x];
+                int32_t Cb = (int32_t)ur[x / h_sub] - 128;
+                int32_t Cr = (int32_t)vr[x / h_sub] - 128;
+                int32_t r  = Y + ((359 * Cr) >> 8);
+                int32_t g  = Y - ((88 * Cb + 183 * Cr) >> 8);
+                int32_t b  = Y + ((454 * Cb) >> 8);
+                if (r < 0) r = 0; else if (r > 255) r = 255;
+                if (g < 0) g = 0; else if (g > 255) g = 255;
+                if (b < 0) b = 0; else if (b > 255) b = 255;
+                dst[x] = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | 0xFF000000u;
+            }
+        }
+    }
+
+    (void)phy_rgba;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
     return VMED_OK;
 }
 
