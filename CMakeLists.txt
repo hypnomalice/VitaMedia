@@ -39,6 +39,8 @@ target_link_libraries(VitaMedia PUBLIC
     SceAvPlayer_stub
     SceJpeg_stub
     SceSysmodule_stub
+    SceSysmem_stub
+    SceLibKernel_stub
 )
 
 include(GNUInstallDirs)

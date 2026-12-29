@@ -20,12 +20,14 @@ extern "C" {
 static inline void *vmed_vgxm_frame_alloc(void *user, uint32_t align, uint32_t size) {
     (void)user;
     (void)align;
+    if (size > UINT32_MAX - 0xFFFFFu) return NULL;
     uint32_t sz = (size + 0xFFFFFu) & ~0xFFFFFu;
     if (sz == 0u) sz = 0x100000u;
     SceUID uid = sceKernelAllocMemBlock("VmedGxmFrame",
                                         SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW,
                                         sz, NULL);
     if (uid < 0) {
+        if (size > UINT32_MAX - 0x3FFFFu) return NULL;
         sz = (size + 0x3FFFFu) & ~0x3FFFFu;
         if (sz == 0u) sz = 0x40000u;
         uid = sceKernelAllocMemBlock("VmedGxmFrame",

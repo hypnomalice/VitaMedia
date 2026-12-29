@@ -42,6 +42,7 @@ VmedResult  vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
 #include <psp2/avplayer.h>
 #include <psp2/jpeg.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/sysmodule.h>
 #ifdef __ARM_NEON
 #include <arm_neon.h>
@@ -56,16 +57,46 @@ typedef struct {
 } VmedMemBlock;
 
 struct VmedPlayer {
-    SceAvPlayerHandle handle;
-    VmedPlayerDesc    desc;
-    VmedMemBlock      blocks[VMED_MAX_MEMBLOCKS];
+    SceAvPlayerHandle    handle;
+    VmedPlayerDesc       desc;
+    VmedMemBlock         blocks[VMED_MAX_MEMBLOCKS];
+    SceKernelLwMutexWork blocks_mtx;
+    bool                 blocks_mtx_ok;
 };
 
-static bool     s_avplayer_mod_loaded = false;
-static bool     s_jpeg_inited = false;
-static SceUID   s_jpeg_phy_uid = -1;
-static uint8_t *s_jpeg_phy_base = NULL;
-static size_t   s_jpeg_phy_size = 0u;
+static bool                 s_avplayer_mod_loaded = false;
+static bool                 s_jpeg_inited = false;
+static SceUID               s_jpeg_phy_uid = -1;
+static uint8_t             *s_jpeg_phy_base = NULL;
+static size_t               s_jpeg_phy_size = 0u;
+static SceKernelLwMutexWork s_jpeg_mtx;
+static int32_t              s_jpeg_mtx_state = 0; /* 0=uninit, 1=initing, 2=ready */
+
+static bool vmed_jpeg_lock(void) {
+    int32_t st = __atomic_load_n(&s_jpeg_mtx_state, __ATOMIC_ACQUIRE);
+    if (st != 2) {
+        int32_t expected = 0;
+        if (__atomic_compare_exchange_n(&s_jpeg_mtx_state, &expected, 1,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (sceKernelCreateLwMutex(&s_jpeg_mtx, "VmedJpegMtx", 0, 0, NULL) < 0) {
+                __atomic_store_n(&s_jpeg_mtx_state, 0, __ATOMIC_RELEASE);
+                return false;
+            }
+            __atomic_store_n(&s_jpeg_mtx_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&s_jpeg_mtx_state, __ATOMIC_ACQUIRE) == 1) {
+                sceKernelDelayThread(100);
+            }
+            if (__atomic_load_n(&s_jpeg_mtx_state, __ATOMIC_ACQUIRE) != 2) return false;
+        }
+    }
+    sceKernelLockLwMutex(&s_jpeg_mtx, 1, NULL);
+    return true;
+}
+
+static void vmed_jpeg_unlock(void) {
+    sceKernelUnlockLwMutex(&s_jpeg_mtx, 1);
+}
 
 static void *vmed_default_alloc(void *arg, uint32_t align, uint32_t size) {
     (void)arg;
@@ -92,12 +123,14 @@ static void *vmed_frame_alloc(void *arg, uint32_t align, uint32_t size) {
     }
     /* SceAvPlayer hardware H.264 decoder requires physically contiguous uncached buffers
      * (1 MiB aligned USER_MAIN_PHYCONT_NC_RW, with 256 KiB aligned USER_CDRAM_RW fallback). */
+    if (size > UINT32_MAX - 0xFFFFFu) return NULL;
     uint32_t phy_sz = (size + 0xFFFFFu) & ~0xFFFFFu;
     if (phy_sz == 0u) phy_sz = 0x100000u;
     SceUID uid = sceKernelAllocMemBlock("VmedFrame",
                                         SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW,
                                         phy_sz, NULL);
     if (uid < 0) {
+        if (size > UINT32_MAX - 0x3FFFFu) return NULL;
         uint32_t cd_sz = (size + 0x3FFFFu) & ~0x3FFFFu;
         if (cd_sz == 0u) cd_sz = 0x40000u;
         uid = sceKernelAllocMemBlock("VmedFrame",
@@ -106,11 +139,12 @@ static void *vmed_frame_alloc(void *arg, uint32_t align, uint32_t size) {
     }
     if (uid < 0) return NULL;
     void *base = NULL;
-    if (sceKernelGetMemBlockBase(uid, &base) < 0) {
+    if (sceKernelGetMemBlockBase(uid, &base) < 0 || !base) {
         sceKernelFreeMemBlock(uid);
         return NULL;
     }
     if (p) {
+        if (p->blocks_mtx_ok) sceKernelLockLwMutex(&p->blocks_mtx, 1, NULL);
         for (uint32_t i = 0; i < VMED_MAX_MEMBLOCKS; ++i) {
             if (!p->blocks[i].used) {
                 p->blocks[i].used = true;
@@ -119,6 +153,7 @@ static void *vmed_frame_alloc(void *arg, uint32_t align, uint32_t size) {
                 break;
             }
         }
+        if (p->blocks_mtx_ok) sceKernelUnlockLwMutex(&p->blocks_mtx, 1);
     }
     return base;
 }
@@ -130,14 +165,26 @@ static void vmed_frame_free(void *arg, void *ptr) {
         p->desc.frame_free(p->desc.alloc_user, ptr);
         return;
     }
+    SceUID uid = -1;
     if (p) {
+        if (p->blocks_mtx_ok) sceKernelLockLwMutex(&p->blocks_mtx, 1, NULL);
         for (uint32_t i = 0; i < VMED_MAX_MEMBLOCKS; ++i) {
             if (p->blocks[i].used && p->blocks[i].base == ptr) {
-                sceKernelFreeMemBlock(p->blocks[i].uid);
+                uid = p->blocks[i].uid;
                 p->blocks[i].used = false;
-                return;
+                p->blocks[i].base = NULL;
+                p->blocks[i].uid  = -1;
+                break;
             }
         }
+        if (p->blocks_mtx_ok) sceKernelUnlockLwMutex(&p->blocks_mtx, 1);
+    }
+    if (uid < 0) {
+        /* Fallback when >16 blocks are simultaneously live */
+        uid = sceKernelFindMemBlockByAddr(ptr, 0);
+    }
+    if (uid >= 0) {
+        sceKernelFreeMemBlock(uid);
     }
 }
 
@@ -158,6 +205,12 @@ VmedPlayer *vmed_player_open(const char *path, const VmedPlayerDesc *desc) {
 
     VmedPlayer *p = (VmedPlayer *)calloc(1u, sizeof(VmedPlayer));
     if (!p) return NULL;
+    if (sceKernelCreateLwMutex(&p->blocks_mtx, "VmedBlkMtx", 0, 0, NULL) < 0) {
+        free(p);
+        return NULL;
+    }
+    p->blocks_mtx_ok = true;
+
     if (desc) {
         p->desc = *desc;
     } else {
@@ -180,13 +233,12 @@ VmedPlayer *vmed_player_open(const char *path, const VmedPlayerDesc *desc) {
      * which appears negative as signed SceAvPlayerHandle/int); 0 indicates failure. */
     p->handle = sceAvPlayerInit(&init);
     if (p->handle == 0) {
-        free(p);
+        vmed_player_close(p);
         return NULL;
     }
 
     if (sceAvPlayerAddSource(p->handle, path) < 0) {
-        sceAvPlayerClose(p->handle);
-        free(p);
+        vmed_player_close(p);
         return NULL;
     }
 
@@ -201,12 +253,21 @@ void vmed_player_close(VmedPlayer *player) {
     if (player->handle != 0) {
         sceAvPlayerStop(player->handle);
         sceAvPlayerClose(player->handle);
+        player->handle = 0;
     }
+    if (player->blocks_mtx_ok) sceKernelLockLwMutex(&player->blocks_mtx, 1, NULL);
     for (uint32_t i = 0; i < VMED_MAX_MEMBLOCKS; ++i) {
         if (player->blocks[i].used) {
             sceKernelFreeMemBlock(player->blocks[i].uid);
             player->blocks[i].used = false;
+            player->blocks[i].base = NULL;
+            player->blocks[i].uid  = -1;
         }
+    }
+    if (player->blocks_mtx_ok) {
+        sceKernelUnlockLwMutex(&player->blocks_mtx, 1);
+        sceKernelDeleteLwMutex(&player->blocks_mtx);
+        player->blocks_mtx_ok = false;
     }
     free(player);
 }
@@ -281,18 +342,23 @@ bool vmed_player_poll_audio(VmedPlayer *player, VmedAudioFrame *out_audio) {
  * Hardware SceJpeg MJPEG Decoder (Physically Contiguous Staging Buffer)
  * ========================================================================= */
 
-static bool vmed_jpeg_ensure_phycont(size_t need_bytes) {
-    /* SceJpeg hardware DMA requires physically contiguous memory (1 MiB multiple). */
-    size_t aligned = (need_bytes + 0xFFFFFu) & ~(size_t)0xFFFFFu;
-    if (aligned < 4u * 1024u * 1024u) aligned = 4u * 1024u * 1024u;
-    if (s_jpeg_phy_base && s_jpeg_phy_size >= aligned) return true;
-
+static void vmed_jpeg_free_phycont_locked(void) {
     if (s_jpeg_phy_uid >= 0) {
         sceKernelFreeMemBlock(s_jpeg_phy_uid);
         s_jpeg_phy_uid  = -1;
         s_jpeg_phy_base = NULL;
         s_jpeg_phy_size = 0u;
     }
+}
+
+static bool vmed_jpeg_ensure_phycont_locked(size_t need_bytes) {
+    /* SceJpeg hardware DMA requires physically contiguous memory (1 MiB multiple). */
+    if (need_bytes > SIZE_MAX - 0xFFFFFu) return false;
+    size_t aligned = (need_bytes + 0xFFFFFu) & ~(size_t)0xFFFFFu;
+    if (aligned < 4u * 1024u * 1024u) aligned = 4u * 1024u * 1024u;
+    if (s_jpeg_phy_base && s_jpeg_phy_size >= aligned) return true;
+
+    vmed_jpeg_free_phycont_locked();
 
     SceUID uid = sceKernelAllocMemBlock("VmedJpegPhy",
                                         SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW,
@@ -309,10 +375,10 @@ static bool vmed_jpeg_ensure_phycont(size_t need_bytes) {
     return true;
 }
 
-VmedResult vmed_jpeg_init(int32_t decoder_count) {
+static VmedResult vmed_jpeg_init_locked(int32_t decoder_count) {
     if (s_jpeg_inited) return VMED_OK;
     if (decoder_count <= 0) decoder_count = 1;
-    if (!vmed_jpeg_ensure_phycont(4u * 1024u * 1024u)) return VMED_ERR_OUT_OF_MEMORY;
+    if (!vmed_jpeg_ensure_phycont_locked(4u * 1024u * 1024u)) return VMED_ERR_OUT_OF_MEMORY;
     SceJpegMJpegInitParam param;
     param.size         = sizeof(param);
     param.decoderCount = decoder_count;
@@ -320,33 +386,51 @@ VmedResult vmed_jpeg_init(int32_t decoder_count) {
     int rc = sceJpegInitMJpegWithParam(&param);
     if (rc < 0) {
         rc = sceJpegInitMJpeg(decoder_count);
-        if (rc < 0) return VMED_ERR_SYS;
+        if (rc < 0) {
+            vmed_jpeg_free_phycont_locked();
+            return VMED_ERR_SYS;
+        }
     }
     s_jpeg_inited = true;
     return VMED_OK;
 }
 
+VmedResult vmed_jpeg_init(int32_t decoder_count) {
+    if (!vmed_jpeg_lock()) return VMED_ERR_SYS;
+    VmedResult r = vmed_jpeg_init_locked(decoder_count);
+    vmed_jpeg_unlock();
+    return r;
+}
+
 void vmed_jpeg_shutdown(void) {
+    if (!vmed_jpeg_lock()) return;
     if (s_jpeg_inited) {
         sceJpegFinishMJpeg();
         s_jpeg_inited = false;
     }
-    if (s_jpeg_phy_uid >= 0) {
-        sceKernelFreeMemBlock(s_jpeg_phy_uid);
-        s_jpeg_phy_uid  = -1;
-        s_jpeg_phy_base = NULL;
-        s_jpeg_phy_size = 0u;
-    }
+    vmed_jpeg_free_phycont_locked();
+    vmed_jpeg_unlock();
 }
 
 VmedResult vmed_jpeg_get_info(const void *jpeg_bytes, size_t jpeg_size, VmedJpegInfo *out_info) {
     if (!jpeg_bytes || jpeg_size == 0u || !out_info) return VMED_ERR_INVALID_ARG;
-    if (!vmed_jpeg_ensure_phycont(jpeg_size + 64u)) return VMED_ERR_OUT_OF_MEMORY;
+    if (jpeg_size > SIZE_MAX - 64u) return VMED_ERR_OUT_OF_MEMORY;
+    if (!vmed_jpeg_lock()) return VMED_ERR_SYS;
+    if (!s_jpeg_inited) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_STATE;
+    }
+    if (!vmed_jpeg_ensure_phycont_locked(jpeg_size + 64u)) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_OUT_OF_MEMORY;
+    }
     memcpy(s_jpeg_phy_base, jpeg_bytes, jpeg_size);
 
     SceJpegOutputInfo ji;
     memset(&ji, 0, sizeof(ji));
-    if (sceJpegGetOutputInfo(s_jpeg_phy_base, (SceSize)jpeg_size, 0, 0, &ji) < 0) {
+    int rc = sceJpegGetOutputInfo(s_jpeg_phy_base, (SceSize)jpeg_size, 0, 0, &ji);
+    vmed_jpeg_unlock();
+    if (rc < 0) {
         return VMED_ERR_FORMAT;
     }
     out_info->width        = ji.width;
@@ -356,17 +440,53 @@ VmedResult vmed_jpeg_get_info(const void *jpeg_bytes, size_t jpeg_size, VmedJpeg
     return VMED_OK;
 }
 
+#ifdef __ARM_NEON
+static inline void neon_jpeg_ycbcr_8px(uint8x8_t y8, uint8x8_t u8, uint8x8_t v8, uint8_t *dst) {
+    int16x8_t y16 = vreinterpretq_s16_u16(vmovl_u8(y8));
+    int16x8_t cb  = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), vdupq_n_s16(128));
+    int16x8_t cr  = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), vdupq_n_s16(128));
+
+    int32x4_t y_lo  = vshll_n_s16(vget_low_s16(y16), 8);
+    int32x4_t y_hi  = vshll_n_s16(vget_high_s16(y16), 8);
+    int16x4_t cb_lo = vget_low_s16(cb), cb_hi = vget_high_s16(cb);
+    int16x4_t cr_lo = vget_low_s16(cr), cr_hi = vget_high_s16(cr);
+
+    int32x4_t r_lo = vmlal_n_s16(y_lo, cr_lo, 359);
+    int32x4_t r_hi = vmlal_n_s16(y_hi, cr_hi, 359);
+    int32x4_t g_lo = vmlal_n_s16(vmlal_n_s16(y_lo, cb_lo, -88), cr_lo, -183);
+    int32x4_t g_hi = vmlal_n_s16(vmlal_n_s16(y_hi, cb_hi, -88), cr_hi, -183);
+    int32x4_t b_lo = vmlal_n_s16(y_lo, cb_lo, 454);
+    int32x4_t b_hi = vmlal_n_s16(y_hi, cb_hi, 454);
+
+    uint8x8x4_t rgba;
+    rgba.val[0] = vqmovun_s16(vcombine_s16(vshrn_n_s32(r_lo, 8), vshrn_n_s32(r_hi, 8)));
+    rgba.val[1] = vqmovun_s16(vcombine_s16(vshrn_n_s32(g_lo, 8), vshrn_n_s32(g_hi, 8)));
+    rgba.val[2] = vqmovun_s16(vcombine_s16(vshrn_n_s32(b_lo, 8), vshrn_n_s32(b_hi, 8)));
+    rgba.val[3] = vdup_n_u8(255u);
+    vst4_u8(dst, rgba);
+}
+#endif
+
 VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
                                  uint32_t *out_rgba, size_t out_rgba_bytes,
                                  uint32_t *out_w, uint32_t *out_h) {
     if (!jpeg_bytes || jpeg_size == 0u || !out_rgba) return VMED_ERR_INVALID_ARG;
+    if (jpeg_size > SIZE_MAX - 512u) return VMED_ERR_OUT_OF_MEMORY;
+
+    if (!vmed_jpeg_lock()) return VMED_ERR_SYS;
     if (!s_jpeg_inited) {
-        VmedResult ir = vmed_jpeg_init(1);
-        if (ir != VMED_OK) return ir;
+        VmedResult ir = vmed_jpeg_init_locked(1);
+        if (ir != VMED_OK) {
+            vmed_jpeg_unlock();
+            return ir;
+        }
     }
 
     size_t in_aligned = (jpeg_size + 255u) & ~(size_t)255u;
-    if (!vmed_jpeg_ensure_phycont(in_aligned + 256u)) return VMED_ERR_OUT_OF_MEMORY;
+    if (!vmed_jpeg_ensure_phycont_locked(in_aligned + 256u)) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_OUT_OF_MEMORY;
+    }
     memcpy(s_jpeg_phy_base, jpeg_bytes, jpeg_size);
 
     /* Query YCbCr output info (format = -1 / NO_CSC_OUTPUT) with fallback to format = 0 */
@@ -377,20 +497,39 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
         memset(&ji, 0, sizeof(ji));
         info_ret = sceJpegGetOutputInfo(s_jpeg_phy_base, (SceSize)jpeg_size, 0, 0, &ji);
         if (info_ret < 0 || ji.width == 0u || ji.height == 0u) {
+            vmed_jpeg_unlock();
             return VMED_ERR_FORMAT;
         }
     }
 
-    size_t rgba_need = (size_t)ji.width * ji.height * 4u;
-    if (out_rgba_bytes < rgba_need) return VMED_ERR_OUT_OF_MEMORY;
+    if ((uint64_t)ji.width * (uint64_t)ji.height > (uint64_t)(SIZE_MAX / 4u)) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_FORMAT;
+    }
+    size_t rgba_need = (size_t)ji.width * (size_t)ji.height * 4u;
+    if (out_rgba_bytes < rgba_need) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_OUT_OF_MEMORY;
+    }
 
-    size_t yuv_need     = ji.outputSize > 0u ? (size_t)ji.outputSize : rgba_need;
-    size_t work_need    = ji.unk_0xc > 0u ? (size_t)ji.unk_0xc : (256u * 1024u);
+    size_t yuv_need  = ji.outputSize > 0u ? (size_t)ji.outputSize : rgba_need;
+    size_t work_need = ji.unk_0xc > 0u ? (size_t)ji.unk_0xc : (256u * 1024u);
+    if (yuv_need > SIZE_MAX - 255u || work_need > SIZE_MAX - 255u) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_OUT_OF_MEMORY;
+    }
     size_t yuv_aligned  = (yuv_need + 255u) & ~(size_t)255u;
     size_t work_aligned = (work_need + 255u) & ~(size_t)255u;
-    size_t total_need   = in_aligned + yuv_aligned + work_aligned;
+    if (yuv_aligned > SIZE_MAX - in_aligned || work_aligned > SIZE_MAX - (in_aligned + yuv_aligned)) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_OUT_OF_MEMORY;
+    }
+    size_t total_need = in_aligned + yuv_aligned + work_aligned;
     if (total_need > s_jpeg_phy_size) {
-        if (!vmed_jpeg_ensure_phycont(total_need)) return VMED_ERR_OUT_OF_MEMORY;
+        if (!vmed_jpeg_ensure_phycont_locked(total_need)) {
+            vmed_jpeg_unlock();
+            return VMED_ERR_OUT_OF_MEMORY;
+        }
         memcpy(s_jpeg_phy_base, jpeg_bytes, jpeg_size);
     }
 
@@ -406,7 +545,10 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
     int dec_ret = dec_fn(phy_in, (SceSize)jpeg_size,
                          phy_yuv, (SceSize)yuv_need,
                          0, phy_work, (SceSize)work_need);
-    if (dec_ret < 0) return VMED_ERR_FORMAT;
+    if (dec_ret < 0) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_FORMAT;
+    }
 
     /* Convert hardware-decoded full-range JPEG YCbCr planes (4:2:0 / 4:2:2 / 4:4:4 / gray)
      * directly to RGBA8888 (avoids VitaSDK sceJpegMJpegCsc ABI mismatches). */
@@ -423,10 +565,26 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
     const uint8_t *y_plane = phy_yuv;
     if (cs_type == 1u) {
         /* Grayscale (Y-only) */
+        if ((uint64_t)y_stride * (uint64_t)h > (uint64_t)yuv_need) {
+            vmed_jpeg_unlock();
+            return VMED_ERR_FORMAT;
+        }
         for (uint32_t y = 0u; y < h; ++y) {
             const uint8_t *yr = y_plane + (size_t)y * y_stride;
             uint32_t *dst = out_rgba + (size_t)y * w;
-            for (uint32_t x = 0u; x < w; ++x) {
+            uint32_t x = 0u;
+#ifdef __ARM_NEON
+            for (; x + 8u <= w; x += 8u) {
+                uint8x8_t g8 = vld1_u8(yr + x);
+                uint8x8x4_t rgba;
+                rgba.val[0] = g8;
+                rgba.val[1] = g8;
+                rgba.val[2] = g8;
+                rgba.val[3] = vdup_n_u8(255u);
+                vst4_u8((uint8_t *)(dst + x), rgba);
+            }
+#endif
+            for (; x < w; ++x) {
                 uint32_t g = yr[x];
                 dst[x] = g | (g << 8) | (g << 16) | 0xFF000000u;
             }
@@ -437,17 +595,34 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
         uint32_t u_stride = (ji.pitch[1].x >= cw) ? ji.pitch[1].x : cw;
         uint32_t u_rows   = (ji.pitch[1].y >= ch) ? ji.pitch[1].y : ch;
         uint32_t v_stride = (ji.pitch[2].x >= cw) ? ji.pitch[2].x : cw;
-        const uint8_t *u_plane = y_plane + (size_t)y_stride * y_rows;
-        const uint8_t *v_plane = u_plane + (size_t)u_stride * u_rows;
+
+        uint64_t y_bytes = (uint64_t)y_stride * (uint64_t)y_rows;
+        uint64_t u_bytes = (uint64_t)u_stride * (uint64_t)u_rows;
+        uint64_t v_bytes = (uint64_t)v_stride * (uint64_t)ch;
+        if (y_bytes > (uint64_t)yuv_need ||
+            u_bytes > (uint64_t)yuv_need - y_bytes ||
+            v_bytes > (uint64_t)yuv_need - y_bytes - u_bytes) {
+            vmed_jpeg_unlock();
+            return VMED_ERR_FORMAT;
+        }
+
+        const uint8_t *u_plane = y_plane + (size_t)y_bytes;
+        const uint8_t *v_plane = u_plane + (size_t)u_bytes;
 
         for (uint32_t y = 0u; y < h; ++y) {
+            uint32_t cy = (v_sub == 1u) ? y : ((v_sub == 2u) ? (y >> 1) : (y / v_sub));
             const uint8_t *yr = y_plane + (size_t)y * y_stride;
-            const uint8_t *ur = u_plane + (size_t)(y / v_sub) * u_stride;
-            const uint8_t *vr = v_plane + (size_t)(y / v_sub) * v_stride;
+            const uint8_t *ur = u_plane + (size_t)cy * u_stride;
+            const uint8_t *vr = v_plane + (size_t)cy * v_stride;
             uint32_t *dst = out_rgba + (size_t)y * w;
             uint32_t x = 0u;
 #ifdef __ARM_NEON
-            if (h_sub == 2u) {
+            if (h_sub == 1u) {
+                for (; x + 8u <= w; x += 8u) {
+                    neon_jpeg_ycbcr_8px(vld1_u8(yr + x), vld1_u8(ur + x), vld1_u8(vr + x),
+                                        (uint8_t *)(dst + x));
+                }
+            } else if (h_sub == 2u) {
                 for (; x + 8u <= w; x += 8u) {
                     uint8x8_t y8 = vld1_u8(yr + x);
                     uint32_t u4, v4;
@@ -455,40 +630,18 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
                     memcpy(&v4, vr + (x >> 1), 4u);
                     uint8x8_t uh = vreinterpret_u8_u32(vdup_n_u32(u4));
                     uint8x8_t vh = vreinterpret_u8_u32(vdup_n_u32(v4));
-                    uint8x8_t u8 = vzip_u8(uh, uh).val[0];
-                    uint8x8_t v8 = vzip_u8(vh, vh).val[0];
-
-                    int16x8_t y16 = vreinterpretq_s16_u16(vmovl_u8(y8));
-                    int16x8_t cb  = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), vdupq_n_s16(128));
-                    int16x8_t cr  = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), vdupq_n_s16(128));
-
-                    int32x4_t y_lo = vshll_n_s16(vget_low_s16(y16), 8);
-                    int32x4_t y_hi = vshll_n_s16(vget_high_s16(y16), 8);
-                    int16x4_t cb_lo = vget_low_s16(cb), cb_hi = vget_high_s16(cb);
-                    int16x4_t cr_lo = vget_low_s16(cr), cr_hi = vget_high_s16(cr);
-
-                    int32x4_t r_lo = vmlal_n_s16(y_lo, cr_lo, 359);
-                    int32x4_t r_hi = vmlal_n_s16(y_hi, cr_hi, 359);
-                    int32x4_t g_lo = vmlal_n_s16(vmlal_n_s16(y_lo, cb_lo, -88), cr_lo, -183);
-                    int32x4_t g_hi = vmlal_n_s16(vmlal_n_s16(y_hi, cb_hi, -88), cr_hi, -183);
-                    int32x4_t b_lo = vmlal_n_s16(y_lo, cb_lo, 454);
-                    int32x4_t b_hi = vmlal_n_s16(y_hi, cb_hi, 454);
-
-                    uint8x8x4_t rgba;
-                    rgba.val[0] = vqmovun_s16(vcombine_s16(vshrn_n_s32(r_lo, 8), vshrn_n_s32(r_hi, 8)));
-                    rgba.val[1] = vqmovun_s16(vcombine_s16(vshrn_n_s32(g_lo, 8), vshrn_n_s32(g_hi, 8)));
-                    rgba.val[2] = vqmovun_s16(vcombine_s16(vshrn_n_s32(b_lo, 8), vshrn_n_s32(b_hi, 8)));
-                    rgba.val[3] = vdup_n_u8(255u);
-                    vst4_u8((uint8_t *)(dst + x), rgba);
+                    neon_jpeg_ycbcr_8px(y8, vzip_u8(uh, uh).val[0], vzip_u8(vh, vh).val[0],
+                                        (uint8_t *)(dst + x));
                 }
             }
 #endif
             for (; x < w; ++x) {
+                uint32_t cx = (h_sub == 1u) ? x : ((h_sub == 2u) ? (x >> 1) : (x / h_sub));
                 int32_t Y  = (int32_t)yr[x];
-                int32_t Cb = (int32_t)ur[x / h_sub] - 128;
-                int32_t Cr = (int32_t)vr[x / h_sub] - 128;
+                int32_t Cb = (int32_t)ur[cx] - 128;
+                int32_t Cr = (int32_t)vr[cx] - 128;
                 int32_t r  = Y + ((359 * Cr) >> 8);
-                int32_t g  = Y - ((88 * Cb + 183 * Cr) >> 8);
+                int32_t g  = Y + ((-88 * Cb - 183 * Cr) >> 8);
                 int32_t b  = Y + ((454 * Cb) >> 8);
                 if (r < 0) r = 0; else if (r > 255) r = 255;
                 if (g < 0) g = 0; else if (g > 255) g = 255;
@@ -498,6 +651,7 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
         }
     }
 
+    vmed_jpeg_unlock();
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
     return VMED_OK;

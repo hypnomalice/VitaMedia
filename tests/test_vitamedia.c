@@ -36,6 +36,18 @@ static void test_thp_jpeg_repair(void) {
     assert(repaired[11] == 0x34);
     assert(repaired[12] == 0xFF && repaired[13] == 0x00);
     assert(repaired[14] == 0xFF && repaired[15] == 0xD9);
+
+    /* Legal JPEG 0xFF fill bytes before SOS marker */
+    const uint8_t fill_thp[] = {
+        0xFF, 0xD8,
+        0xFF, 0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00,
+        0x33, 0xFF, 0x44,
+        0xFF, 0xD9
+    };
+    len = vmed_thp_repair_jpeg(fill_thp, sizeof(fill_thp), repaired, sizeof(repaired));
+    assert(len == 15u);
+    assert(repaired[10] == 0xFF && repaired[11] == 0x00);
+    assert(repaired[13] == 0xFF && repaired[14] == 0xD9);
 }
 
 static void test_thp_container_stream(void) {
@@ -117,6 +129,13 @@ static void test_yuv_csc(void) {
     uint32_t rgba2[4];
     vmed_i420_to_rgba(y, u1, v1, 2u, 2u, 2u, 1u, 1u, rgba2);
     assert(memcmp(rgba, rgba2, sizeof(rgba)) == 0);
+
+    /* Odd-width (3x2) NV12 with default uv_stride=0 -> (3+1)&~1 = 4 bytes/row */
+    uint8_t y3[6]  = { 235, 16, 235, 16, 235, 16 };
+    uint8_t uv3[4] = { 128, 128, 128, 128 };
+    uint32_t rgba3[6];
+    vmed_nv12_to_rgba(y3, uv3, 3u, 2u, 0u, 0u, rgba3);
+    assert((rgba3[2] & 0xFFu) >= 253u && (rgba3[5] & 0xFFu) <= 2u);
 }
 
 int main(void) {

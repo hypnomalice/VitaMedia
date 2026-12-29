@@ -26,6 +26,8 @@ static inline float rd_bef32(const uint8_t *p) {
 struct VmedThp {
     VmedThpInfo    info;
     FILE          *fp;
+    uint64_t       fp_pos;
+    bool           fp_pos_valid;
     const uint8_t *mem;
     size_t         mem_size;
     uint32_t       cur_frame;
@@ -37,13 +39,25 @@ struct VmedThp {
 
 static bool thp_read_at(VmedThp *t, uint32_t offset, void *dst, size_t len) {
     if (t->mem) {
-        if ((size_t)offset + len > t->mem_size) return false;
+        if (len > t->mem_size || (size_t)offset > t->mem_size - len) return false;
         memcpy(dst, t->mem + offset, len);
         return true;
     }
     if (!t->fp) return false;
-    if (fseek(t->fp, (long)offset, SEEK_SET) != 0) return false;
-    return fread(dst, 1u, len, t->fp) == len;
+    if (!t->fp_pos_valid || t->fp_pos != (uint64_t)offset) {
+        if (fseek(t->fp, (long)offset, SEEK_SET) != 0) {
+            t->fp_pos_valid = false;
+            return false;
+        }
+        t->fp_pos = (uint64_t)offset;
+        t->fp_pos_valid = true;
+    }
+    if (fread(dst, 1u, len, t->fp) != len) {
+        t->fp_pos_valid = false;
+        return false;
+    }
+    t->fp_pos += (uint64_t)len;
+    return true;
 }
 
 static VmedResult thp_parse_header(VmedThp *t) {
@@ -74,6 +88,7 @@ static VmedResult thp_parse_header(VmedThp *t) {
     uint32_t num_comp = rd_be32(comp_hdr);
     if (num_comp > 16u) num_comp = 16u;
 
+    if (comp_info_offset > UINT32_MAX - 20u) return VMED_ERR_FORMAT;
     uint32_t pos = comp_info_offset + 20u;
     for (uint32_t i = 0; i < num_comp; ++i) {
         uint8_t ctype = comp_hdr[4u + i];
@@ -110,9 +125,12 @@ VmedThp *vmed_thp_open_file(const char *path, VmedThpInfo *out_info) {
     if (!path) return NULL;
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
+    setvbuf(fp, NULL, _IOFBF, 65536u);
     VmedThp *t = (VmedThp *)calloc(1u, sizeof(VmedThp));
     if (!t) { fclose(fp); return NULL; }
     t->fp = fp;
+    t->fp_pos = 0u;
+    t->fp_pos_valid = true;
     if (thp_parse_header(t) != VMED_OK) {
         vmed_thp_close(t);
         return NULL;
@@ -168,14 +186,20 @@ size_t vmed_thp_repair_jpeg(const uint8_t *thp_jpeg, size_t thp_len,
             i++;
             continue;
         }
+        /* Skip legal JPEG 0xFF fill bytes before marker code */
+        while (i + 1u < thp_len && thp_jpeg[i + 1u] == 0xFFu) {
+            i++;
+        }
+        if (i + 1u >= thp_len) break;
         uint8_t marker = thp_jpeg[i + 1u];
-        if (marker == 0xD8u || marker == 0xD9u || (marker >= 0xD0u && marker <= 0xD7u) || marker == 0x01u) {
+        if (marker == 0x00u || marker == 0xD8u || marker == 0xD9u ||
+            (marker >= 0xD0u && marker <= 0xD7u) || marker == 0x01u) {
             i += 2u;
             continue;
         }
         if (i + 3u >= thp_len) break;
         uint16_t seg_len = (uint16_t)(((uint16_t)thp_jpeg[i + 2u] << 8) | thp_jpeg[i + 3u]);
-        if (seg_len < 2u || i + 2u + seg_len > thp_len) return 0u;
+        if (seg_len < 2u || (size_t)seg_len > thp_len - (i + 2u)) return 0u;
         if (marker == 0xDAu) {
             scan_start = i + 2u + seg_len;
             break;
@@ -221,7 +245,8 @@ VmedResult vmed_thp_read_frame(VmedThp *thp,
                                uint8_t *out_audio, size_t audio_cap, size_t *out_audio_size) {
     if (!thp || !out_jpeg || !out_jpeg_size) return VMED_ERR_INVALID_ARG;
     if (thp->cur_frame >= thp->info.frame_count) return VMED_ERR_EOF;
-    if (thp->cur_size < 12u) return VMED_ERR_FORMAT;
+    uint32_t hdr_bytes = thp->info.has_audio ? 16u : 12u;
+    if (thp->cur_size < hdr_bytes) return VMED_ERR_FORMAT;
 
     if (thp->cur_size > thp->scratch_cap) {
         uint8_t *nb = (uint8_t *)realloc(thp->scratch, thp->cur_size);
@@ -238,9 +263,9 @@ VmedResult vmed_thp_read_frame(VmedThp *thp,
     /* scratch+4 = prev_total_size */
     uint32_t image_size = rd_be32(thp->scratch + 8);
     uint32_t audio_size = thp->info.has_audio ? rd_be32(thp->scratch + 12) : 0u;
-    uint32_t hdr_bytes  = thp->info.has_audio ? 16u : 12u;
 
-    if (hdr_bytes + image_size + audio_size > thp->cur_size) {
+    uint32_t payload_avail = thp->cur_size - hdr_bytes;
+    if (image_size > payload_avail || audio_size > payload_avail - image_size) {
         return VMED_ERR_FORMAT;
     }
 
@@ -320,7 +345,7 @@ void vmed_nv12_to_rgba(const uint8_t *y_plane, const uint8_t *uv_plane,
                        uint32_t *out_rgba) {
     if (!y_plane || !uv_plane || !out_rgba || width == 0u || height == 0u) return;
     if (y_stride == 0u)  y_stride  = width;
-    if (uv_stride == 0u) uv_stride = width;
+    if (uv_stride == 0u) uv_stride = (width + 1u) & ~1u;
 
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t *yr  = y_plane + (size_t)y * y_stride;

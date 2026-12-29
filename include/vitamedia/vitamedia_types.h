@@ -22,7 +22,8 @@ typedef enum {
     VMED_ERR_FORMAT = -4,
     VMED_ERR_SYS = -5,
     VMED_ERR_EOF = -6,
-    VMED_ERR_UNSUPPORTED = -7
+    VMED_ERR_UNSUPPORTED = -7,
+    VMED_ERR_STATE = -8
 } VmedResult;
 
 typedef enum {
