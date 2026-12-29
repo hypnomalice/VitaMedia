@@ -388,8 +388,7 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
     size_t work_need    = ji.unk_0xc > 0u ? (size_t)ji.unk_0xc : (256u * 1024u);
     size_t yuv_aligned  = (yuv_need + 255u) & ~(size_t)255u;
     size_t work_aligned = (work_need + 255u) & ~(size_t)255u;
-    size_t rgba_aligned = (rgba_need + 255u) & ~(size_t)255u;
-    size_t total_need   = in_aligned + yuv_aligned + work_aligned + rgba_aligned;
+    size_t total_need   = in_aligned + yuv_aligned + work_aligned;
     if (total_need > s_jpeg_phy_size) {
         if (!vmed_jpeg_ensure_phycont(total_need)) return VMED_ERR_OUT_OF_MEMORY;
         memcpy(s_jpeg_phy_base, jpeg_bytes, jpeg_size);
@@ -398,7 +397,6 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
     uint8_t *phy_in   = s_jpeg_phy_base;
     uint8_t *phy_yuv  = phy_in + in_aligned;
     uint8_t *phy_work = phy_yuv + yuv_aligned;
-    uint8_t *phy_rgba = phy_work + work_aligned;
 
     /* Note: VitaSDK <psp2/jpeg.h> misplaces `mode` at arg 3; real SceJpeg ABI is
      * (pJpeg, isize, pYCbCr, osize, decodeMode, pCoefBuffer, coefBufferSize). */
@@ -500,7 +498,6 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
         }
     }
 
-    (void)phy_rgba;
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
     return VMED_OK;
