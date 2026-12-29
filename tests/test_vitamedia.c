@@ -48,6 +48,29 @@ static void test_thp_jpeg_repair(void) {
     assert(len == 15u);
     assert(repaired[10] == 0xFF && repaired[11] == 0x00);
     assert(repaired[13] == 0xFF && repaired[14] == 0xD9);
+
+    /* Large THP frame with scattered 0xFF bytes + zero-FF run + tight capacity check */
+    uint8_t big_thp[512];
+    uint8_t big_out[600];
+    big_thp[0] = 0xFF; big_thp[1] = 0xD8;
+    big_thp[2] = 0xFF; big_thp[3] = 0xDA;
+    big_thp[4] = 0x00; big_thp[5] = 0x04;
+    big_thp[6] = 0x01; big_thp[7] = 0x00;
+    size_t ff_count = 0u;
+    for (size_t i = 8u; i < 508u; ++i) {
+        if ((i % 37u) == 0u || i == 8u || i == 507u) {
+            big_thp[i] = 0xFFu;
+            ff_count++;
+        } else {
+            big_thp[i] = (uint8_t)((i * 7u) & 0x7Fu);
+        }
+    }
+    big_thp[508] = 0xFF; big_thp[509] = 0xD9;
+    big_thp[510] = 0x00; big_thp[511] = 0x00;
+    size_t expect_len = 510u + ff_count;
+    assert(vmed_thp_repair_jpeg(big_thp, sizeof(big_thp), big_out, expect_len) == expect_len);
+    assert(vmed_thp_repair_jpeg(big_thp, sizeof(big_thp), big_out, expect_len - 1u) == 0u);
+    assert(big_out[expect_len - 2u] == 0xFF && big_out[expect_len - 1u] == 0xD9);
 }
 
 static void test_thp_container_stream(void) {

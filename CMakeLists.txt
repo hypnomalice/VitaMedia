@@ -37,6 +37,7 @@ target_compile_options(VitaMedia PRIVATE
 
 target_link_libraries(VitaMedia PUBLIC
     SceAvPlayer_stub
+    SceGxm_stub
     SceJpeg_stub
     SceSysmodule_stub
     SceSysmem_stub

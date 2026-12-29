@@ -40,6 +40,8 @@ VmedResult  vmed_jpeg_init(int32_t decoder_count);
 void        vmed_jpeg_shutdown(void);
 VmedResult  vmed_jpeg_get_info(const void *jpeg_bytes, size_t jpeg_size, VmedJpegInfo *out_info);
 
+struct SceGxmTexture;
+
 /**
  * Decode a baseline JPEG (or converted .THP frame) into RGBA8888 pixels.
  * `out_rgba` must have at least `info.width * info.height * 4` bytes.
@@ -47,6 +49,15 @@ VmedResult  vmed_jpeg_get_info(const void *jpeg_bytes, size_t jpeg_size, VmedJpe
 VmedResult  vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
                                   uint32_t *out_rgba, size_t out_rgba_bytes,
                                   uint32_t *out_w, uint32_t *out_h);
+
+/**
+ * Zero-copy GPU-mapped JPEG/THP hardware decode directly into a YUV420P3 SceGxmTexture
+ * (`SCE_GXM_TEXTURE_FORMAT_YUV420P3_CSC0`: 0 CPU CSC, 62.5% less bandwidth).
+ * The backing PHYCONT memory stays valid until the next vmed_jpeg_decode_*() or shutdown.
+ */
+VmedResult  vmed_jpeg_decode_yuv_gxm(const void *jpeg_bytes, size_t jpeg_size,
+                                     struct SceGxmTexture *out_tex,
+                                     uint32_t *out_w, uint32_t *out_h);
 
 /* =========================================================================
  * GameCube / Wii .THP Video Container + Standard JPEG Repair

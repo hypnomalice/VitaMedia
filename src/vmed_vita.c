@@ -36,10 +36,17 @@ VmedResult  vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
     (void)jpeg_bytes; (void)jpeg_size; (void)out_rgba; (void)out_rgba_bytes; (void)out_w; (void)out_h;
     return VMED_ERR_UNSUPPORTED;
 }
+VmedResult  vmed_jpeg_decode_yuv_gxm(const void *jpeg_bytes, size_t jpeg_size,
+                                     struct SceGxmTexture *out_tex,
+                                     uint32_t *out_w, uint32_t *out_h) {
+    (void)jpeg_bytes; (void)jpeg_size; (void)out_tex; (void)out_w; (void)out_h;
+    return VMED_ERR_UNSUPPORTED;
+}
 
 #else /* PS Vita Hardware Backend (SceAvPlayer + SceJpeg) */
 
 #include <psp2/avplayer.h>
+#include <psp2/gxm.h>
 #include <psp2/jpeg.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
@@ -69,6 +76,8 @@ static bool                 s_jpeg_inited = false;
 static SceUID               s_jpeg_phy_uid = -1;
 static uint8_t             *s_jpeg_phy_base = NULL;
 static size_t               s_jpeg_phy_size = 0u;
+static bool                 s_jpeg_phy_gxm_mapped = false;
+static int                  s_jpeg_info_fmt = -1; /* Cached working format (-1 or 0) */
 static SceKernelLwMutexWork s_jpeg_mtx;
 static int32_t              s_jpeg_mtx_state = 0; /* 0=uninit, 1=initing, 2=ready */
 
@@ -343,12 +352,43 @@ bool vmed_player_poll_audio(VmedPlayer *player, VmedAudioFrame *out_audio) {
  * ========================================================================= */
 
 static void vmed_jpeg_free_phycont_locked(void) {
+    if (s_jpeg_phy_gxm_mapped && s_jpeg_phy_base) {
+        sceGxmUnmapMemory(s_jpeg_phy_base);
+        s_jpeg_phy_gxm_mapped = false;
+    }
     if (s_jpeg_phy_uid >= 0) {
         sceKernelFreeMemBlock(s_jpeg_phy_uid);
         s_jpeg_phy_uid  = -1;
         s_jpeg_phy_base = NULL;
         s_jpeg_phy_size = 0u;
     }
+}
+
+static bool vmed_jpeg_ensure_gxm_mapped_locked(void) {
+    if (!s_jpeg_phy_base || s_jpeg_phy_size == 0u) return false;
+    if (s_jpeg_phy_gxm_mapped) return true;
+    if (sceGxmMapMemory(s_jpeg_phy_base, (SceSize)s_jpeg_phy_size, SCE_GXM_MEMORY_ATTRIB_READ) < 0) {
+        return false;
+    }
+    s_jpeg_phy_gxm_mapped = true;
+    return true;
+}
+
+/* Single-call cached sceJpegGetOutputInfo helper (eliminates duplicate query per frame) */
+static bool vmed_jpeg_query_info_locked(const uint8_t *phy_in, size_t jpeg_size, SceJpegOutputInfo *ji) {
+    memset(ji, 0, sizeof(*ji));
+    int rc = sceJpegGetOutputInfo(phy_in, (SceSize)jpeg_size, s_jpeg_info_fmt, 0, ji);
+    if (rc >= 0 && ji->width > 0u && ji->height > 0u) {
+        return true;
+    }
+    int alt = (s_jpeg_info_fmt == -1) ? 0 : -1;
+    memset(ji, 0, sizeof(*ji));
+    rc = sceJpegGetOutputInfo(phy_in, (SceSize)jpeg_size, alt, 0, ji);
+    if (rc >= 0 && ji->width > 0u && ji->height > 0u) {
+        s_jpeg_info_fmt = alt;
+        return true;
+    }
+    return false;
 }
 
 static bool vmed_jpeg_ensure_phycont_locked(size_t need_bytes) {
@@ -489,17 +529,11 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
     }
     memcpy(s_jpeg_phy_base, jpeg_bytes, jpeg_size);
 
-    /* Query YCbCr output info (format = -1 / NO_CSC_OUTPUT) with fallback to format = 0 */
+    /* Single-call cached YCbCr output info query (eliminates duplicate sceJpegGetOutputInfo per frame) */
     SceJpegOutputInfo ji;
-    memset(&ji, 0, sizeof(ji));
-    int info_ret = sceJpegGetOutputInfo(s_jpeg_phy_base, (SceSize)jpeg_size, -1, 0, &ji);
-    if (info_ret < 0 || ji.width == 0u || ji.height == 0u) {
-        memset(&ji, 0, sizeof(ji));
-        info_ret = sceJpegGetOutputInfo(s_jpeg_phy_base, (SceSize)jpeg_size, 0, 0, &ji);
-        if (info_ret < 0 || ji.width == 0u || ji.height == 0u) {
-            vmed_jpeg_unlock();
-            return VMED_ERR_FORMAT;
-        }
+    if (!vmed_jpeg_query_info_locked(s_jpeg_phy_base, jpeg_size, &ji)) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_FORMAT;
     }
 
     if ((uint64_t)ji.width * (uint64_t)ji.height > (uint64_t)(SIZE_MAX / 4u)) {
@@ -654,6 +688,102 @@ VmedResult vmed_jpeg_decode_rgba(const void *jpeg_bytes, size_t jpeg_size,
     vmed_jpeg_unlock();
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
+    return VMED_OK;
+}
+
+VmedResult vmed_jpeg_decode_yuv_gxm(const void *jpeg_bytes, size_t jpeg_size,
+                                    struct SceGxmTexture *out_tex,
+                                    uint32_t *out_w, uint32_t *out_h) {
+    if (!jpeg_bytes || jpeg_size == 0u || !out_tex) return VMED_ERR_INVALID_ARG;
+    if (jpeg_size > SIZE_MAX - 512u) return VMED_ERR_OUT_OF_MEMORY;
+
+    if (!vmed_jpeg_lock()) return VMED_ERR_SYS;
+    if (!s_jpeg_inited) {
+        VmedResult ir = vmed_jpeg_init_locked(1);
+        if (ir != VMED_OK) {
+            vmed_jpeg_unlock();
+            return ir;
+        }
+    }
+
+    size_t in_aligned = (jpeg_size + 255u) & ~(size_t)255u;
+    if (!vmed_jpeg_ensure_phycont_locked(in_aligned + 256u)) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_OUT_OF_MEMORY;
+    }
+    memcpy(s_jpeg_phy_base, jpeg_bytes, jpeg_size);
+
+    SceJpegOutputInfo ji;
+    if (!vmed_jpeg_query_info_locked(s_jpeg_phy_base, jpeg_size, &ji)) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_FORMAT;
+    }
+
+    uint32_t cs_type = ((uint32_t)ji.colorSpace >> 16) & 0xFFu;
+    uint32_t h_sub   = ((uint32_t)ji.colorSpace >> 8) & 0xFFu;
+    uint32_t v_sub   = ((uint32_t)ji.colorSpace) & 0xFFu;
+    if (h_sub == 0u || h_sub > 4u) h_sub = 2u;
+    if (v_sub == 0u || v_sub > 4u) v_sub = 2u;
+    /* Hardware YUV420P3 texture requires 4:2:0 planar YCbCr */
+    if (cs_type == 1u || h_sub != 2u || v_sub != 2u) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_UNSUPPORTED;
+    }
+
+    size_t yuv_need  = ji.outputSize > 0u ? (size_t)ji.outputSize : ((size_t)ji.width * (size_t)ji.height * 3u / 2u);
+    size_t work_need = ji.unk_0xc > 0u ? (size_t)ji.unk_0xc : (256u * 1024u);
+    if (yuv_need > SIZE_MAX - 255u || work_need > SIZE_MAX - 255u) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_OUT_OF_MEMORY;
+    }
+    size_t yuv_aligned  = (yuv_need + 255u) & ~(size_t)255u;
+    size_t work_aligned = (work_need + 255u) & ~(size_t)255u;
+    if (yuv_aligned > SIZE_MAX - in_aligned || work_aligned > SIZE_MAX - (in_aligned + yuv_aligned)) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_OUT_OF_MEMORY;
+    }
+    size_t total_need = in_aligned + yuv_aligned + work_aligned;
+    if (total_need > s_jpeg_phy_size) {
+        if (!vmed_jpeg_ensure_phycont_locked(total_need)) {
+            vmed_jpeg_unlock();
+            return VMED_ERR_OUT_OF_MEMORY;
+        }
+        memcpy(s_jpeg_phy_base, jpeg_bytes, jpeg_size);
+    }
+
+    if (!vmed_jpeg_ensure_gxm_mapped_locked()) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_SYS;
+    }
+
+    uint8_t *phy_in   = s_jpeg_phy_base;
+    uint8_t *phy_yuv  = phy_in + in_aligned;
+    uint8_t *phy_work = phy_yuv + yuv_aligned;
+
+    typedef int (*VmedJpegDecodeYCbCrFn)(const SceUInt8 *, SceSize, SceUInt8 *, SceSize,
+                                         SceInt32, void *, SceSize);
+    VmedJpegDecodeYCbCrFn dec_fn = (VmedJpegDecodeYCbCrFn)(uintptr_t)&sceJpegDecodeMJpegYCbCr;
+    int dec_ret = dec_fn(phy_in, (SceSize)jpeg_size,
+                         phy_yuv, (SceSize)yuv_need,
+                         0, phy_work, (SceSize)work_need);
+    if (dec_ret < 0) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_FORMAT;
+    }
+
+    uint32_t tex_w = (ji.pitch[0].x >= ji.width)  ? ji.pitch[0].x : ji.width;
+    uint32_t tex_h = (ji.pitch[0].y >= ji.height) ? ji.pitch[0].y : ji.height;
+    int gxm_rc = sceGxmTextureInitLinear(out_tex, phy_yuv,
+                                         SCE_GXM_TEXTURE_FORMAT_YUV420P3_CSC0,
+                                         tex_w, tex_h, 0);
+    if (gxm_rc < 0) {
+        vmed_jpeg_unlock();
+        return VMED_ERR_SYS;
+    }
+
+    vmed_jpeg_unlock();
+    if (out_w) *out_w = ji.width;
+    if (out_h) *out_h = ji.height;
     return VMED_OK;
 }
 
